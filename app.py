@@ -16,11 +16,28 @@ st.set_page_config(
 )
 
 
-def load_stored_metrics() -> pd.DataFrame:
+@st.cache_data(ttl=300, show_spinner=False)
+def load_stored_metrics_cached(cache_buster: str) -> pd.DataFrame:
+    _ = cache_buster
     init_db()
     with get_connection() as conn:
         rows = conn.execute("SELECT * FROM stock_metrics ORDER BY final_rank ASC").fetchall()
     return pd.DataFrame([dict(r) for r in rows])
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def compute_metrics_cached(df: pd.DataFrame, risk_free_annual: float, cache_buster: str) -> pd.DataFrame:
+    _ = cache_buster
+    if df.empty:
+        return df.copy()
+    recalc_df = compute_screener_metrics(df, risk_free_annual=risk_free_annual)
+    for col in ["final_rank", "in_top_30", "peak_price", "dropped_50pct", "status_note"]:
+        if col in df.columns:
+            recalc_df[col] = df[col].values
+    recalc_df = recalc_df.sort_values("final_rank").reset_index(drop=True)
+    recalc_df["sd_1m"] = recalc_df["vol_1m"]
+    recalc_df["sd_3m"] = recalc_df["vol_3m"]
+    return recalc_df
 
 
 def main() -> None:
@@ -52,7 +69,7 @@ def main() -> None:
             "Worker Threads",
             min_value=4,
             max_value=16,
-            value=8,
+            value=6,
             step=2,
         )
 
@@ -66,6 +83,11 @@ def main() -> None:
             st.text_input("Search Symbol or Company", placeholder="e.g. TATACOMM or BANK")
             .strip()
             .upper()
+        )
+
+        auto_sync_on_load = st.checkbox(
+            "Auto-run initial/monthly sync on empty DB or new month",
+            value=False,
         )
 
         refresh_clicked = st.button("Refresh Latest Market Data", type="primary", use_container_width=True)
@@ -85,34 +107,32 @@ def main() -> None:
             progress_callback=on_progress,
         )
         progress_bar.empty()
+        st.cache_data.clear()
         st.success(
             f"Updated {summary.get('fetched_count', 0)} stocks at {summary.get('updated_at', '')} "
             f"(Top-30 replacements: {summary.get('replaced_count', 0)})."
         )
-    else:
-        with st.spinner("Checking monthly schedule and loading database..."):
-            ensure_monthly_or_initial_sync(
+    elif auto_sync_on_load:
+        with st.spinner("Checking monthly schedule..."):
+            sync_res = ensure_monthly_or_initial_sync(
                 risk_free_annual=risk_free_annual,
                 max_workers=max_workers,
             )
+        if sync_res.get("status") != "cached_current_month":
+            st.cache_data.clear()
 
-    df = load_stored_metrics()
+    init_db()
+    cache_buster = get_meta("last_refresh_utc") or "empty"
+    df = load_stored_metrics_cached(cache_buster)
+
     if df.empty:
-        st.warning(
-            "No stocks currently match the ₹20,000 Cr–₹35,000 Cr filter with >=250 trading days, "
-            "or network/rate limits returned empty data. Click **Refresh Latest Market Data** to retry."
+        st.info(
+            "No stocks in `stock_metrics` yet. Choose your candidate cap and click "
+            "**Refresh Latest Market Data** (or enable auto-sync in the sidebar)."
         )
         return
 
-    recalc_df = compute_screener_metrics(df, risk_free_annual=risk_free_annual)
-    for col in ["final_rank", "in_top_30", "peak_price", "dropped_50pct", "status_note"]:
-        if col in df.columns:
-            recalc_df[col] = df[col].values
-    recalc_df = recalc_df.sort_values("final_rank").reset_index(drop=True)
-
-    # Expose 1M and 3M SD columns cleanly for display while keeping internal calculations intact
-    recalc_df["sd_1m"] = recalc_df["vol_1m"]
-    recalc_df["sd_3m"] = recalc_df["vol_3m"]
+    recalc_df = compute_metrics_cached(df, risk_free_annual=risk_free_annual, cache_buster=cache_buster)
 
     current_month = datetime.now(timezone.utc).strftime("%Y-%m")
     last_month = get_meta("last_monthly_run") or current_month
@@ -147,7 +167,6 @@ def main() -> None:
         fig.update_layout(xaxis_tickangle=-45, height=380)
         st.plotly_chart(fig, use_container_width=True)
 
-    # Excludes peak_price, vol_1m, vol_3m, and positivity score columns (pos_avg/pos_1m/pos_3m)
     table_cols = [
         "final_rank",
         "symbol",
